@@ -1,7 +1,8 @@
 import type { Context, Hono } from 'hono';
 import sanitizeHtml from 'sanitize-html';
+import { registerAdminRoutes } from './admin';
 import type { Entry, Projection } from './challenge-calculation';
-import { getChallengeSettings, registerChallengeDataRoutes } from './challenge-data';
+import { getChallengeSettings, finalizeChallenge, registerChallengeDataRoutes } from './challenge-data';
 import type { ChallengeSettings } from './challenge-settings';
 import { confirmPrize, prizeKinds, type PrizeKind } from './prize-decisions';
 import { readChallengeHistory } from './challenge-history';
@@ -193,6 +194,7 @@ export const registerGamificationRoutes = (
   readAuthenticatedPrincipal: ReadAuthenticatedPrincipal,
   canAccessCompany: CanAccessCompany,
 ): void => {
+  registerAdminRoutes(app, (c) => requireSuperuser(c, readAuthenticatedPrincipal));
   registerChallengeDataRoutes(app, (c) => requireSuperuser(c, readAuthenticatedPrincipal), findGamification);
   app.get('/media/*', async (c) => {
     const encodedKey = c.req.path.slice('/media/'.length);
@@ -247,7 +249,7 @@ export const registerGamificationRoutes = (
     const company = await findCompany(c.env.DB, companyId);
     if (!company) return c.json({ error: 'Company not found.' }, 404);
     await deactivateExpiredGamifications(c.env.DB, new Date().toISOString());
-    return c.json(await readChallengeHistory(c.env.DB, companyId, auth.principal.role === 'company'));
+    return c.json(await readChallengeHistory(c.env.DB, companyId, auth.principal.role === 'company'||c.req.query('preview')==='1'));
   });
 
   app.get('/companies/:companyPublicId/gamifications/:gamificationPublicId', async (c) => {
@@ -321,16 +323,18 @@ export const registerGamificationRoutes = (
 
     const settings = savedSettings ? JSON.parse(savedSettings.settings_json) as ChallengeSettings : null;
     const projection = latestPublication?.projection_json ? JSON.parse(latestPublication.projection_json) as Projection : null;
-    const isCompany = auth.principal.role === 'company';
+    const isCompany = auth.principal.role === 'company' || c.req.query('preview')==='1';
     const visibleRows: RankingRow[] = rankingResult.results.filter((row: RankingRow) => !isCompany || row.member_active !== 0 || gamification.status === 'closed');
     const rankings = visibleRows.map((row) => serializeRanking(row, gamification.value_precision, c.env, c.req.url, isCompany ? settings : null));
     const hidden = new Set(isCompany && settings ? settings.metrics.filter(({ key }) => settings.hiddenMetrics.includes(key)).flatMap(({ key, label }) => [key, label]) : []);
-    const challengeInfo = settings ? portalCalculation(settings, projection, visibleRows, rankings, isCompany) : null;
+    const hiddenGoal=isCompany && settings?.goalMetric && settings.hiddenMetrics.includes(settings.goalMetric);
+    const challengeInfo = settings ? portalCalculation(settings, projection, visibleRows, rankings, isCompany, key=>assetUrl(c.env,key,c.req.url)) : null;
 
     return c.json({
       ok: true,
       gamification: {
         ...serializeGamification(gamification, c.env, c.req.url),
+        ...(hiddenGoal?{goal:null,goalUnit:null}:{}),
         prizes: prizeResult.results.map((row: PrizeRow) => {
           const prize = serializePrize(row, c.env, c.req.url);
           const winnerIds = new Set(row.winners_json ? JSON.parse(row.winners_json) as number[] : []);
@@ -341,7 +345,7 @@ export const registerGamificationRoutes = (
         rankingPublishedAt: latestPublication?.published_at ?? null,
         rankingTotal: formatDecimal(visibleRows.reduce((total, row) => total + row.score_value, 0), gamification.value_precision),
         challengeInfo,
-        rules: ruleResult.results.map(serializeGamificationRule),
+        rules: settings?.rules.length ? settings.rules.map((r,i)=>({position:i+1,title:r.label,description:r.multiplier?`Bonus ×${r.multiplier}`:`${r.rate} puntos por unidad`,iconName:'target'})) : ruleResult.results.map(serializeGamificationRule),
         blockOneCards: metricCardResult.results.map(serializeMetricCard),
         blockTwoCards: promoCardResult.results.map((row: PromoCardRow) => serializePromoCard(row, c.env, c.req.url)),
       },
@@ -477,6 +481,9 @@ export const registerGamificationRoutes = (
     let gamification = await findGamification(c.env.DB, c.req.param('gamificationPublicId'));
     if (!gamification) return c.json({ error: 'Gamification not found.' }, 404);
     const now = new Date().toISOString();
+    const configured = await getChallengeSettings(c.env.DB,gamification.id);
+    const config = configured ? JSON.parse(configured.settings_json) as ChallengeSettings : null;
+    if(config && (config.rankingMode ? config.rankingMode !== 'individual' : config.showTeams) && await c.env.DB.prepare("SELECT 1 FROM challenge_members WHERE gamification_id=? AND active=1 AND (team_id IS NULL OR zone='') LIMIT 1").bind(gamification.id).first()) return c.json({error:'Asigna equipo a todos los participantes activos antes de activar.'},409);
     const currentDate = now.slice(0, 10);
     if (gamification.status === 'active' && gamification.end_at < currentDate) {
       await deactivateGamification(c.env.DB, gamification.id, now);
@@ -1161,7 +1168,7 @@ const requireSuperuser = async (
   return { ok: false, response: c.json({ error: 'Forbidden.' }, 403) };
 };
 
-const parseGamificationInput = (
+export const parseGamificationInput = (
   body: unknown,
   existing?: GamificationRow,
 ): { ok: true; value: GamificationInput } | { ok: false; error: string } => {
@@ -1249,7 +1256,7 @@ const sanitizeDescription = (value: string): string | null => {
   return visibleText && sanitized.length <= maxDescriptionLength ? sanitized : null;
 };
 
-const parsePrizeInput = (
+export const parsePrizeInput = (
   body: unknown,
   existing?: PrizeRow,
 ): {
@@ -1554,29 +1561,31 @@ const serializePrize = (row: PrizeRow, env: Env, requestUrl?: string) => ({
 
 const serializeRanking = (row: RankingRow, precision: number, env: Env, requestUrl?: string, privacy: ChallengeSettings | null = null) => {
   const entry = row.calculation_json ? JSON.parse(row.calculation_json) as Entry : null;
-  const anonymous = privacy?.anonymousFrom != null && row.position >= privacy.anonymousFrom;
+  const anonymous = privacy?.anonymousFrom != null && (entry?.position??row.position) >= privacy.anonymousFrom;
   const hidden = new Set(privacy?.metrics.filter(({ key }) => privacy.hiddenMetrics.includes(key)).flatMap(({ key, label }) => [key, label]));
   return {
     participantCode: privacy ? `p-${row.participant_id}` : row.participant_code,
-    fullName: anonymous ? `Participante ${row.position}` : row.full_name,
+    fullName: anonymous ? `Participante ${entry?.position??row.position}` : entry?.fullName??row.full_name,
     pictureUrl: row.picture_key && !anonymous && privacy?.showPhotos !== false ? assetUrl(env, row.picture_key, requestUrl) : null,
-    position: row.position,
+    position: entry?.position ?? row.position,
     score: formatDecimal(row.score_value, precision),
     positionChange: entry ? entry.positionChange : row.position_change,
     scoreChange: entry ? entry.scoreChange?.toFixed(precision) ?? null : row.score_change === null ? null : formatDecimal(row.score_change, precision),
     customFields: Object.fromEntries(Object.entries(parseStoredFieldValues(row.custom_fields_json)).filter(([key]) => !hidden.has(key))),
-    calculation: entry ? { weekPoints: entry.weekPoints, distance: entry.distance, streak: entry.streak, eligible: entry.eligible,
-      minimumsMissing: entry.minimumsMissing, breakdown: entry.breakdown, badgeIds: entry.badges.map(({ id }) => id) } : null,
+    calculation: entry ? { positionChangeFromStart:entry.positionChangeFromStart??0, teamId:entry.teamId,teamName:entry.zone,teamColor:entry.teamColor, weekPoints: entry.weekPoints, distance: entry.distance, streak: entry.streak, eligible: entry.eligible,
+      minimumsMissing: privacy?entry.minimumsMissing.map(label=>privacy.minimums.some(m=>privacy.hiddenMetrics.includes(m.metric)&&m.label===label)?'Requisito privado':label):entry.minimumsMissing, breakdown: entry.breakdown, badgeIds: entry.badges.map(({ id }) => id) } : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 };
 
-function portalCalculation(settings: ChallengeSettings, projection: Projection | null, rows: RankingRow[], ranking: ReturnType<typeof serializeRanking>[], isCompany: boolean) {
+function portalCalculation(settings: ChallengeSettings, projection: Projection | null, rows: RankingRow[], ranking: ReturnType<typeof serializeRanking>[], isCompany: boolean, assetUrlFromKey:(key:string)=>string) {
   const names = new Map(rows.map((row, index) => [row.participant_code, ranking[index]!]));
-  const safeProjection = projection ? { ...projection,
-    teams: projection.teams.map((team) => ({ ...team, mvpCode: names.get(team.mvpCode)?.participantCode ?? '' })),
-    missions: projection.missions.map(({ winners, leaders, ...mission }) => ({ ...mission, winnerCount: winners.length,
+  const hidden=new Set(isCompany?settings.hiddenMetrics:[]);
+  const visibleMissions=settings.missions.filter(m=>!hidden.has(m.metric));
+  const safeProjection = projection ? { ...projection,goalTotal:settings.goalMetric&&hidden.has(settings.goalMetric)?0:projection.goalTotal,
+    teams: projection.teams.map((team) => ({ ...team, members:team.members?.flatMap(m=>{const safe=names.get(m.code);return safe?[{...m,code:safe.participantCode,name:safe.fullName}]:[];}),mvpCode: names.get(team.mvpCode)?.participantCode ?? '' })),
+    missions: projection.missions.filter(m=>visibleMissions.some(v=>v.id===m.id)).map(({ winners, leaders, ...mission }) => ({ ...mission, winnerCount: winners.length,
       leaders: leaders.map((leader) => ({ ...leader, key: settings.missions.find(({ id }) => id === mission.id)?.kind === 'zones'
         ? leader.key : names.get(leader.key)?.fullName ?? (isCompany ? 'Participante' : leader.key) })) })),
     duels: settings.showDuels ? (projection.duels ?? []).map((duel) => ({ ...duel,
@@ -1584,6 +1593,7 @@ function portalCalculation(settings: ChallengeSettings, projection: Projection |
       right: duel.right.map((code) => names.get(code)?.fullName ?? 'Participante'),
     })) : [],
     news: projection.news.flatMap((item) => {
+      if((item.missionId&&!visibleMissions.some(m=>m.id===item.missionId)) || (item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&hidden.has(b.metric))))return [];
       const participant = item.code ? names.get(item.code) : undefined;
       if (isCompany && item.code && !participant) return [];
       const row = item.code ? rows.find(({ participant_code }) => participant_code === item.code) : undefined;
@@ -1591,8 +1601,9 @@ function portalCalculation(settings: ChallengeSettings, projection: Projection |
       return [{ ...item, code: participant?.participantCode, text: recordedName && participant ? item.text.replace(recordedName, participant.fullName) : item.text }];
     }),
   } : null;
-  return { rules: settings.rules, metrics: settings.metrics.map(({ key, label }) => ({ key, label })), minimums: settings.minimums,
-    tieBreakers: settings.tieBreakers, missions: settings.missions, badges: settings.badges, showTeams: settings.showTeams, showDuels: settings.showDuels ?? false,
+  return { rules: settings.rules, metrics: settings.metrics.filter(m=>!hidden.has(m.key)).map(({ key, label }) => ({ key, label })), minimums: settings.minimums.map(m=>hidden.has(m.metric)?{...m,value:0,label:'Requisito privado'}:m),
+    rankingMode:settings.rankingMode??(settings.showTeams?'both':'individual'),enabledPages:settings.enabledPages,milestones:settings.milestones,
+    tieBreakers: settings.tieBreakers, missions: visibleMissions, badges: settings.badges.map(b=>({...b,description:hidden.has(b.metric)?'Condición privada del reto.':b.description,threshold:hidden.has(b.metric)?0:b.threshold,imageUrl:b.imageKey?assetUrlFromKey(b.imageKey):undefined})), showTeams: settings.showTeams, showDuels: settings.showDuels ?? false,
     tvInterval: settings.tvInterval, tvLimit: settings.tvLimit ?? 10, updateDays: settings.updateDays ?? [], projection: safeProjection };
 }
 
@@ -1638,8 +1649,10 @@ const goalTotalSql = `COALESCE(
   (SELECT COALESCE(SUM(r.score_value), 0) FROM rankings r WHERE r.gamification_id = gamifications.id)
 )`;
 
-const deactivateExpiredGamifications = (db: D1Database, actualEndAt: string): Promise<D1Result> =>
-  db
+const deactivateExpiredGamifications = async (db: D1Database, actualEndAt: string): Promise<D1Result> => {
+  const expired=await db.prepare("SELECT id FROM gamifications WHERE status='active' AND end_at<?").bind(actualEndAt.slice(0,10)).all<{id:number}>();
+  for(const challenge of expired.results)await finalizeChallenge(db,challenge.id);
+  return db
     .prepare(
       `UPDATE gamifications
        SET status = 'closed',
@@ -1654,9 +1667,11 @@ const deactivateExpiredGamifications = (db: D1Database, actualEndAt: string): Pr
     )
     .bind(actualEndAt, actualEndAt, actualEndAt.slice(0, 10))
     .run();
+};
 
-const deactivateGamification = (db: D1Database, id: number, actualEndAt: string): Promise<D1Result> =>
-  db
+const deactivateGamification = async (db: D1Database, id: number, actualEndAt: string): Promise<D1Result> => {
+  await finalizeChallenge(db,id);
+  return db
     .prepare(
       `UPDATE gamifications
        SET status = 'closed',
@@ -1671,6 +1686,7 @@ const deactivateGamification = (db: D1Database, id: number, actualEndAt: string)
     )
     .bind(actualEndAt, actualEndAt, id)
     .run();
+};
 
 const enqueueMediaStatement = (db: D1Database, key: string): D1PreparedStatement =>
   db.prepare('INSERT OR IGNORE INTO media_deletion_queue (object_key) VALUES (?)').bind(key);
@@ -1828,7 +1844,7 @@ const readImageBytes = async (
   return { ok: true, bytes };
 };
 
-const webpDimensions = (bytes: Uint8Array): { width: number; height: number } | null => {
+export const webpDimensions = (bytes: Uint8Array): { width: number; height: number } | null => {
   if (
     bytes.length < 25 ||
     ascii(bytes, 0, 4) !== 'RIFF' ||

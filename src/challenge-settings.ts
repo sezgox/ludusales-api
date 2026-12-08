@@ -20,17 +20,28 @@ export type Badge = {
   description: string;
   rarity: 'common' | 'rare' | 'epic' | 'legendary';
   points: number;
-  rule: 'metric' | 'points' | 'streak' | 'position' | 'climb' | 'minimums' | 'missions';
+  rule: 'metric' | 'points' | 'streak' | 'position' | 'climb' | 'minimums' | 'missions' | 'hold' | 'first1' | 'weekly' | 'leader' | 'record' | 'zone' | 'duel' | 'played' | 'won' | 'manual';
   metric: string;
   threshold: number;
   active: boolean;
+  icon?: string;
+  imageKey?: string;
+  imageUrl?: string;
+  scope?: 'update' | 'challenge';
+  consecutive?: number;
 };
+export type GoalMilestone = { id: string; percentage: number; points: number; reward: string };
+export type RankingMode = 'individual' | 'teams' | 'both';
+export const portalPages = ['inicio', 'ranking', 'equipos', 'misiones', 'insignias', 'premios', 'reto', 'historico'] as const;
 export type Duel = {
   id: string; title: string; round: string; format: 'solo' | 'pairs'; left: string[]; right: string[];
   leftFrom: string; rightFrom: string; metric: string; start: string; end: string; stake: string; useZone: boolean;
 };
 
 export type ChallengeSettings = {
+  rankingMode?: RankingMode;
+  enabledPages?: string[];
+  milestones?: GoalMilestone[];
   metrics: Metric[];
   rules: PointRule[];
   minimums: Minimum[];
@@ -59,7 +70,7 @@ export const emptySettings: ChallengeSettings = {
 
 const colors = ['common', 'rare', 'epic', 'legendary'] as const;
 const missionKinds = ['first', 'most', 'all', 'collective', 'zones'] as const;
-const badgeRules = ['metric', 'points', 'streak', 'position', 'climb', 'minimums', 'missions'] as const;
+const badgeRules = ['metric', 'points', 'streak', 'position', 'climb', 'minimums', 'missions', 'hold', 'first1', 'weekly', 'leader', 'record', 'zone', 'duel', 'played', 'won', 'manual'] as const;
 const keyPattern = /^[a-z][a-z0-9_]{0,47}$/;
 
 export function record(value: unknown): Record<string, unknown> | null {
@@ -125,7 +136,8 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
   });
   unique(metrics.map(({ key }) => key), 'Claves de métricas');
   unique(['zona', ...metrics.map(({ label }) => label.toLocaleLowerCase('es'))], 'Etiquetas de métricas');
-  const metric = (raw: unknown): string => {
+  const metric = (raw: unknown, derived=false): string => {
+    if (derived && (raw === 'puntos' || raw === 'racha')) return raw;
     const found = metrics.find(({ key }) => key === raw);
     if (!found) throw new Error(`Métrica no definida: ${typeof raw === 'string' ? raw : 'sin asignar'}.`);
     return found.key;
@@ -141,7 +153,7 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
     return { metric: metric(key), operator: oneOf(operator, ['>=', '<='], 'Operador'), value: decimal(value, 'Umbral'), label: string(label, 'Motivo visible') };
   });
   const streak = body.streak === null ? null : object(body.streak, 'Bonus de racha');
-  const tieBreakers = list(body.tieBreakers, 'Desempates', 10).map(metric);
+  const tieBreakers = list(body.tieBreakers, 'Desempates', 10).map(value=>metric(value));
   unique(tieBreakers, 'Desempates');
   const missionIds: string[] = [];
   const missions = list(body.missions, 'Misiones', 40).map((raw): Mission => {
@@ -150,7 +162,7 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
     const identifier = string(id, 'Identificador');
     missionIds.push(identifier);
     return { id: identifier, title: string(title, 'Título'), description: string(description, 'Objetivo', 600),
-      kind: oneOf(kind, missionKinds, 'Tipo de misión'), metric: metric(key), threshold: decimal(threshold, 'Umbral'),
+      kind: oneOf(kind, missionKinds, 'Tipo de misión'), metric: metric(key,true), threshold: decimal(threshold, 'Umbral'),
       start, end, reward: decimal(reward, 'Recompensa'), featured: boolean(featured, 'Destacar') };
   });
   unique(missionIds, 'Misiones');
@@ -159,7 +171,9 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
     const rule = oneOf(item['rule'], badgeRules, 'Regla de insignia');
     return { id: string(item['id'], 'Identificador'), title: string(item['title'], 'Nombre'), description: string(item['description'], 'Descripción', 600),
       rarity: oneOf(item['rarity'], colors, 'Rareza'), points: decimal(item['points'], 'Puntos'), rule,
-      metric: rule === 'metric' ? metric(item['metric']) : '', threshold: decimal(item['threshold'], 'Umbral'), active: boolean(item['active'], 'Activa') };
+      icon: item['icon'] ? string(item['icon'], 'Icono', 60) : 'award', imageKey: item['imageKey'] ? string(item['imageKey'], 'Imagen', 200) : undefined,
+      scope: item['scope'] === 'challenge' ? 'challenge' : 'update', consecutive: item['consecutive'] == null ? 3 : whole(item['consecutive'], 'Actualizaciones', 1, 100),
+      metric: ['metric', 'leader', 'record'].includes(rule) ? metric(item['metric']) : '', threshold: decimal(item['threshold'], 'Umbral'), active: boolean(item['active'], 'Activa') };
   });
   unique(badges.map(({ id }) => id), 'Insignias');
   const bracket = new Map<string, Duel>();
@@ -197,13 +211,20 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
     .map(([key, value]) => [key, string(value, 'Cabecera del Excel', 80)]));
   unique([...allowedColumns].map((key) => (columns[key] ?? key).toLocaleLowerCase('es')), 'Mapeo del Excel');
 
-  return { metrics, rules, minimums, tieBreakers, missions, badges, columns, duels: [...bracket.values()],
+  const rankingMode = body['rankingMode'] == null ? (body.showTeams ? 'both' : 'individual') : oneOf(body['rankingMode'], ['individual', 'teams', 'both'], 'Tipo de ranking');
+  const milestones = list(body['milestones'] ?? [], 'Hitos', 20).map((raw): GoalMilestone => {
+    const item = object(raw, 'Hito');
+    return { id: string(item['id'], 'Identificador'), percentage: whole(item['percentage'], 'Porcentaje', 1, 100), points: decimal(item['points'], 'Recompensa'), reward: typeof item['reward'] === 'string' ? item['reward'].trim().slice(0, 300) : '' };
+  }).sort((a,b) => a.percentage-b.percentage);
+  unique(milestones.map(x => x.id), 'Hitos');
+  unique(milestones.map(x => String(x.percentage)), 'Porcentajes');
+  return { rankingMode, milestones, enabledPages: list(body['enabledPages'] ?? [...portalPages], 'Páginas', 8).map(x => oneOf(x, portalPages, 'Página')), metrics, rules, minimums, tieBreakers, missions, badges, columns, duels: [...bracket.values()],
     streak: streak ? { length: whole(streak['length'], 'Longitud de racha', 1, 50), points: decimal(streak['points'], 'Bonus de racha') } : null,
     goalMetric: body.goalMetric === null ? null : metric(body.goalMetric),
     mode: oneOf(body.mode, ['accumulated', 'period'], 'Modo de importación'),
-    showTeams: boolean(body.showTeams, 'Mostrar equipos'), showDuels: boolean(body.showDuels, 'Mostrar enfrentamientos'), showPhotos: boolean(body.showPhotos, 'Mostrar fotos'),
+    showTeams: rankingMode !== 'individual', showDuels: boolean(body.showDuels, 'Mostrar enfrentamientos'), showPhotos: boolean(body.showPhotos, 'Mostrar fotos'),
     anonymousFrom: body.anonymousFrom === null ? null : whole(body.anonymousFrom, 'Puesto de anonimización', 1, 1000),
-    hiddenMetrics: list(body.hiddenMetrics, 'Métricas sensibles', 30).map(metric),
+    hiddenMetrics: list(body.hiddenMetrics, 'Métricas sensibles', 30).map(value=>metric(value)),
     tvInterval: whole(body.tvInterval, 'Intervalo de TV', 3, 120),
     tvLimit: whole(body.tvLimit, 'Número de personas en TV', 3, 100),
     updateDays: [...new Set(list(body.updateDays, 'Días de actualización', 7).map((raw) => whole(raw, 'Día de la semana', 1, 7)))],

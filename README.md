@@ -224,3 +224,9 @@ npm run deploy
 ```
 
 `RESEND_FROM_EMAIL` debe pertenecer a un dominio verificado en Resend para producción.
+
+## Admin de integración
+
+La migración 0021 añade borradores versionados, equipos por empresa, perfiles de importación y revocación de sesiones. El admin usa GET/PUT /superuser/gamifications/:id/configuration-draft y POST /superuser/gamifications/:id/publish-configuration. Guardar un borrador no cambia el portal; publicar configuración tampoco recalcula resultados. Las reglas se aplican al siguiente Excel. El cierre genera una instantánea final desde métricas acumuladas sin volver a sumar el archivo de periodo.
+
+El script preview:staging aplica migraciones solo a ludusales-db-staging. Conserva el acceso admin existente; STAGING_ADMIN_CODE es obligatorio únicamente en el primer despliegue o para rotarlo explícitamente.

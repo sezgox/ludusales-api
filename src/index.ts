@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import { and, asc, eq } from 'drizzle-orm';
+import { sql, and, asc, eq } from 'drizzle-orm';
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1';
 import * as schema from './db/schema';
 import { companies, users } from './db/schema';
@@ -63,6 +63,7 @@ type JwtPayload = {
   iat: number;
   exp: number;
   jti: string;
+  sessionRevision?: string;
 };
 
 type AuthenticatedPrincipal =
@@ -150,6 +151,7 @@ app.post('/auth/login', async (c) => {
       iat: now,
       exp: now + sessionMaxAgeSeconds,
       jti: crypto.randomUUID(),
+      sessionRevision: principal.role === 'company' ? (await c.env.DB.prepare('SELECT revision FROM company_session_revisions WHERE company_id=(SELECT id FROM companies WHERE public_id=?)').bind(principal.company.public_id).first<{revision:string}>())?.revision : undefined,
     },
     c.env.JWT_SECRET,
   );
@@ -537,6 +539,11 @@ const readPrincipalFromDb = async (
     .limit(1)
     .get();
 
+  if (user?.companyId != null) {
+    const revision = await db.run(sql`SELECT revision FROM company_session_revisions WHERE company_id=${user.companyId}`);
+    const current = revision.results[0]?.['revision'];
+    if (current && current !== payload.sessionRevision) return null;
+  }
   return user ? principalFromDbUser(db, user) : null;
 };
 
@@ -753,6 +760,7 @@ const parseJwtPayload = (encodedPayload: string): JwtPayload | null => {
     role,
     iat,
     exp,
+    sessionRevision: typeof body['sessionRevision'] === 'string' ? body['sessionRevision'] : undefined,
     jti,
   };
 };

@@ -20,7 +20,7 @@ if (buildWorker && buildWorker !== workerName) {
 }
 
 const adminCode = process.env.STAGING_ADMIN_CODE?.trim();
-if (!adminCode || adminCode.length < 20 || adminCode.length > 80) {
+if (adminCode && (adminCode.length < 20 || adminCode.length > 80)) {
   throw new Error('Set STAGING_ADMIN_CODE to a unique login code of 20–80 characters.');
 }
 
@@ -49,6 +49,9 @@ if (!demo.results.length) {
   runWrangler([...execute, '--file', './seed/portal-demo.sql']);
 }
 
+const [admin] = JSON.parse(runWrangler([...execute, '--command', "SELECT 1 FROM users WHERE public_id = 'c24d42a1-d63f-4f0a-ad11-d6844c27aedb' AND role = 'superuser'", '--json'], true));
+if (!adminCode && !admin.results.length) throw new Error('STAGING_ADMIN_CODE is required for the first deployment.');
+if (adminCode) {
 const codeHash = createHash('sha256').update(adminCode).digest('base64url');
 runWrangler([...execute, '--command', `
   INSERT INTO users (public_id, role, display_name, email, access_code_hash)
@@ -57,5 +60,7 @@ runWrangler([...execute, '--command', `
   ON CONFLICT(public_id) DO UPDATE SET access_code_hash = excluded.access_code_hash
   WHERE users.access_code_hash <> excluded.access_code_hash;
 `]);
+
+}
 
 runWrangler(['preview', '--worker-name', workerName, '--name', 'staging']);

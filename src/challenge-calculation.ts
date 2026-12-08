@@ -1,7 +1,7 @@
 import { record, validDate, type Badge, type ChallengeSettings, type ImportMode, type Mission } from './challenge-settings';
 import { calculateDuels, type DuelResult } from './challenge-duels';
 
-export type Member = { id: number; code: string; fullName: string; zone: string; active: boolean };
+export type Member = { id: number; code: string; fullName: string; zone: string; active: boolean; teamId?: string | null; teamColor?: string; role?: string; played?: number; won?: number; manualBadgeIds?: string[] };
 export type Metrics = Record<string, number>;
 type PointsLine = { label: string; points: number };
 type Award = { id: string; points: number; date: string };
@@ -21,6 +21,8 @@ export type Entry = Member & {
   streakPoints: number;
   badges: Award[];
   missionAwards: Award[];
+  milestoneAwards?: Award[];
+  positionChangeFromStart?: number;
   eligible: boolean;
   minimumsMissing: string[];
 };
@@ -33,9 +35,9 @@ export type MissionResult = {
   winners: number[];
 };
 
-export type TeamResult = { name: string; total: number; average: number; position: number; change: number | null; mvpCode: string; count: number };
+export type TeamResult = { name: string; total: number; average: number; position: number; change: number | null; mvpCode: string; count: number; id?: string | null; color?: string; weekAverage?: number; streak?: number; members?: Array<{code:string;name:string;score:number}> };
 export type News = { text: string; priority: number; code?: string; badgeId?: string; missionId?: string };
-export type Projection = { dataDate: string; goalTotal: number; teams: TeamResult[]; missions: MissionResult[]; duels: DuelResult[]; news: News[] };
+export type Projection = { dataDate: string; goalTotal: number; teams: TeamResult[]; missions: MissionResult[]; duels: DuelResult[]; news: News[]; milestones?: Array<{id:string;achieved:boolean;percentage:number;reward:string;points:number}>; final?: boolean };
 export type Publication = { date: string; entries: Map<number, Entry>; projection: Projection | null };
 
 type Input = { sourceName: string; sourceHash: string | null; mode: ImportMode; headers: string[]; rows: unknown[]; allowDecreases: boolean };
@@ -64,10 +66,10 @@ function monday(date: string): string {
   return day.toISOString().slice(0, 10);
 }
 
-function rank<T>(items: T[], score: (item: T) => number, assign: (item: T, position: number) => void): void {
+function rank<T>(items: T[], score: (item: T) => number, assign: (item: T, position: number) => void, same?: (a:T,b:T)=>boolean): void {
   let position = 0;
   items.forEach((item, index) => {
-    if (!index || score(item) !== score(items[index - 1]!)) position = index + 1;
+    if (!index || (same ? !same(item,items[index-1]!) : score(item) !== score(items[index - 1]!))) position = index + 1;
     assign(item, position);
   });
 }
@@ -134,6 +136,8 @@ function evaluateMissions(settings: ChallengeSettings, entries: Entry[], past: P
 }
 
 function missionValue(mission: Mission, entry: Entry, baseline: Entry | undefined, kind: string | undefined): number {
+  if(mission.metric==='puntos') return Math.max(0,entry.baseScore-(baseline?.baseScore??0));
+  if(mission.metric==='racha') return entry.streak;
   const value = entry.metrics[mission.metric] ?? 0;
   return kind === 'sum' ? Math.max(0, value - (baseline?.metrics[mission.metric] ?? 0)) : value;
 }
@@ -150,20 +154,33 @@ function groupZones<T>(items: T[], zoneOf: (item: T) => string): Map<string, T[]
   return grouped;
 }
 
-function badgeEarned(badge: Badge, entry: Entry): boolean {
+function badgeEarned(badge: Badge, entry: Entry, entries:Entry[], past:Publication[], closed:boolean, entriesMissionCount:number, currentDate:string): boolean {
+  const first=past.at(-1)?.entries.get(entry.id);
+  const last=past[0]?.entries.get(entry.id);
+  const value=(e:Entry)=>e.metrics[badge.metric]??0;
   switch (badge.rule) {
     case 'metric': return (entry.metrics[badge.metric] ?? 0) >= badge.threshold;
     case 'points': return entry.score >= badge.threshold;
     case 'streak': return entry.streak >= badge.threshold;
     case 'position': return entry.position <= badge.threshold;
-    case 'climb': return (entry.positionChange ?? 0) >= badge.threshold;
+    case 'climb': return (badge.scope==='challenge' ? (first?.position??entry.position)-entry.position : entry.positionChange ?? 0) >= badge.threshold;
     case 'minimums': return entry.eligible;
-    case 'missions': return entry.missionAwards.length >= badge.threshold;
+    case 'missions': return badge.threshold===0 ? entry.missionAwards.length>0 && entry.missionAwards.length>=entriesMissionCount : entry.missionAwards.length >= badge.threshold;
+    case 'hold': return entry.position<=badge.threshold && past.slice(0,(badge.consecutive??3)-1).length===(badge.consecutive??3)-1 && past.slice(0,(badge.consecutive??3)-1).every(p=>(p.entries.get(entry.id)?.position??Infinity)<=badge.threshold);
+    case 'first1': return !past.length && entry.position===1;
+    case 'weekly': {const weeks=new Map<string,number>();for(const p of [...past].reverse())weeks.set(monday(p.date),p.entries.get(entry.id)?.position??Infinity);weeks.set(monday(currentDate),entry.position);const positions=[...weeks.values()];return positions.length>=2 && positions.every((v,i)=>!i || v<positions[i-1]!);}
+    case 'leader': return value(entry)>0 && entries.every(e=>value(e)<=value(entry));
+    case 'record': return value(entry)>0 && value(entry)>Math.max(0,...past.flatMap(p=>[...p.entries.values()].map(value)));
+    case 'zone': {if(!closed || !entry.zone)return false;const zones=groupZones(entries,e=>e.zone);const avg=(team:Entry[])=>team.reduce((n,e)=>n+e.score,0)/team.length;return [...zones.values()].every(t=>avg(t)<=avg(zones.get(entry.zone)!));}
+    case 'duel': {if(!last)return false;const above=[...past[0]!.entries.values()].filter(e=>e.position<last.position).sort((a,b)=>b.position-a.position)[0];return !!above && above.score-last.score<badge.threshold && entry.position<(entries.find(e=>e.id===above.id)?.position??0);}
+    case 'played': return (entry.played??0)+(closed?1:0)>=badge.threshold;
+    case 'won': return closed && entry.position===1 && (entry.won??0)+1>=badge.threshold;
+    case 'manual': return entry.manualBadgeIds?.includes(badge.id)===true;
   }
 }
 
 export function calculatePublication(raw: unknown, settings: ChallengeSettings, roster: Member[], past: Publication[],
-  bounds: { start: string; end: string; precision: number; today: string }): Result {
+  bounds: { start: string; end: string; precision: number; today: string; closed?: boolean; goal?: number | null }): Result {
   const input = readInput(raw, settings);
   if (!input || !settings.rules.length) return { ok: false, errors: ['Configura las reglas de puntos y selecciona un Excel maestro válido.'], warnings: [] };
 
@@ -262,10 +279,11 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     const baseScore = sumPoints(breakdown);
     return { ...member, zone: next?.zone ?? old?.zone ?? member.zone, metrics, period: next?.period ?? {}, breakdown, score: baseScore,
       baseScore, position: 0, positionChange: null, scoreChange: null, weekPoints: 0, distance: null,
-      streak: old?.streak ?? 0, streakPoints: old?.streakPoints ?? 0, badges: [...(old?.badges ?? [])], missionAwards: [...(old?.missionAwards ?? [])],
+      streak: old?.streak ?? 0, streakPoints: old?.streakPoints ?? 0, badges: [...(old?.badges ?? [])], missionAwards: [...(old?.missionAwards ?? [])], milestoneAwards: [...(old?.milestoneAwards ?? [])],
       eligible: minimumsMissing.length === 0, minimumsMissing };
   });
   const news: News[] = [];
+  for(const entry of entries) {const old=past[0]?.entries.get(entry.id);entry.streak=bounds.closed?(old?.streak??0):entry.baseScore>(old?.baseScore??0)?(old?.streak??0)+1:0;}
   const missions = evaluateMissions(settings, entries, past, date);
   const missionById = new Map(settings.missions.map((mission) => [mission.id, mission]));
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
@@ -279,6 +297,7 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     }
   }
 
+  const sameRank=(a:Entry,b:Entry)=>a.score===b.score && settings.tieBreakers.every(key=>(a.metrics[key]??0)===(b.metrics[key]??0));
   const compare = (left: Entry, right: Entry) => {
     if (left.score !== right.score) return right.score - left.score;
     for (const key of settings.tieBreakers) {
@@ -291,10 +310,10 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
   for (const entry of entries) {
     const old = previous?.date ? previous.entries.get(entry.id) : undefined;
     const missionPoints = sumPoints(entry.missionAwards);
-    if (!old || round(entry.baseScore + missionPoints) > round(old.baseScore + sumPoints(old.missionAwards))) {
-      entry.streak += 1;
+    if (!bounds.closed && (!old || round(entry.baseScore + missionPoints) > round(old.baseScore + sumPoints(old.missionAwards)))) {
+      entry.streak = (old?.streak ?? 0) + 1;
       if (settings.streak && entry.streak % settings.streak.length === 0) entry.streakPoints = round(entry.streakPoints + settings.streak.points);
-    } else {
+    } else if(!bounds.closed) {
       entry.streak = 0;
     }
     entry.score = round(entry.baseScore + missionPoints + sumPoints(entry.badges) + entry.streakPoints);
@@ -304,11 +323,11 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     entry.position = position;
     const old = previous?.entries.get(entry.id);
     entry.positionChange = old ? old.position - position : null;
-  });
+  }, sameRank);
 
   for (const entry of entries) {
     for (const badge of settings.badges) {
-      if (badge.active && badgeEarned(badge, entry) && takeAward(entry.badges, badge.id, badge.points, date)) {
+      if (badge.active && badgeEarned(badge, entry, entries, past, bounds.closed===true, settings.missions.length,date) && takeAward(entry.badges, badge.id, badge.points, date)) {
         const priority = 3 + ['common', 'rare', 'epic', 'legendary'].indexOf(badge.rarity);
         news.push({ text: `${entry.fullName} consiguió «${badge.title}».`, priority, code: entry.code, badgeId: badge.id });
       }
@@ -320,6 +339,15 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     if (entry.streakPoints) entry.breakdown.push({ label: 'Racha', points: entry.streakPoints });
     entry.score = sumPoints(entry.breakdown);
   }
+  const goalMetric = settings.goalMetric;
+  const goalTotal = round(entries.reduce((total, entry) => total + (goalMetric ? entry.metrics[goalMetric] ?? 0 : entry.score), 0));
+  const milestones=(settings.milestones??[]).map(m=>{
+    const already=previous?.projection?.milestones?.find(x=>x.id===m.id)?.achieved===true;
+    const achieved=already || (bounds.goal!=null && bounds.goal>0 && goalTotal*100>=bounds.goal*m.percentage);
+    if(achieved && !already) for(const entry of entries) if(takeAward(entry.milestoneAwards!,m.id,m.points,date)) news.push({text:entry.fullName+' consigue el hito '+m.percentage+' %.',priority:4,code:entry.code});
+    return {...m,achieved};
+  });
+  for(const entry of entries){const points=sumPoints(entry.milestoneAwards??[]);if(points) entry.breakdown.push({label:'Hitos colectivos',points});entry.score=sumPoints(entry.breakdown);}
   if (entries.some(({ score }) => !Number.isSafeInteger(Math.round(score * scale)) || score * scale > 9_000_000_000_000)) {
     return { ok: false, errors: ['El total calculado supera el máximo permitido para la precisión del reto.'], warnings };
   }
@@ -329,11 +357,12 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     entry.position = position;
     entry.positionChange = old ? old.position - position : null;
     entry.scoreChange = old ? round(entry.score - old.score) : null;
+    entry.positionChangeFromStart = (past.at(-1)?.entries.get(entry.id)?.position ?? entry.position) - entry.position;
     entry.weekPoints = round(entry.score - (weekBaseline?.entries.get(entry.id)?.score ?? 0));
     if (entry.positionChange && entry.positionChange > 0) {
       news.push({ text: `${entry.fullName} subió ${entry.positionChange} ${entry.positionChange === 1 ? 'puesto' : 'puestos'}.`, priority: 1 + Math.min(4, entry.positionChange), code: entry.code });
     }
-  });
+  }, sameRank);
   for (let index = 1, above = entries[0]; index < entries.length; index += 1) {
     const entry = entries[index]!;
     const previousEntry = entries[index - 1]!;
@@ -344,15 +373,13 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
   const previousTeams = previous?.projection?.teams ?? [];
   const teams = [...groupZones(entries, (entry) => entry.zone)].map(([name, members]): TeamResult => {
     const total = round(members.reduce((sum, entry) => sum + entry.score, 0));
-    return { name, total, average: total / members.length, position: 0, change: null, mvpCode: members[0]!.code, count: members.length };
+    return { name, id:members[0]?.teamId, color:members[0]?.teamColor??'#1e7a3c', total, average: total / members.length, weekAverage:members.reduce((n,e)=>n+e.weekPoints,0)/members.length, members:members.map(e=>({code:e.code,name:e.fullName,score:e.score})), position: 0, change: null, mvpCode: members[0]!.code, count: members.length };
   }).sort((a, b) => b.average - a.average || a.name.localeCompare(b.name, 'es'));
   rank(teams, ({ average }) => average, (team, position) => {
     team.position = position;
     const old = previousTeams.find(({ name }) => team.name === name);
     team.change = old ? old.position - position : null;
   });
-  const goalMetric = settings.goalMetric;
-  const goalTotal = round(entries.reduce((total, entry) => total + (goalMetric ? entry.metrics[goalMetric] ?? 0 : entry.score), 0));
-  return { ok: true, input, entries, warnings, projection: { dataDate: date, goalTotal, teams, missions, duels: calculateDuels(settings, entries, past, date),
+  return { ok: true, input, entries, warnings, projection: { dataDate: date, goalTotal, teams, missions, milestones, final:bounds.closed===true, duels: calculateDuels(settings, entries, past, date),
     news: news.sort((left, right) => right.priority - left.priority).slice(0, 12) } };
 }

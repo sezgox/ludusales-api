@@ -5,18 +5,25 @@ import { emptySettings, parseChallengeSettings, record, type ChallengeSettings }
 type Db = Env['DB'];
 type AppContext = Context<{ Bindings: Env }>;
 type Admin = { ok: true; principal: { user_public_id: string } } | { ok: false; response: Response };
-export type Challenge = { id: number; public_id: string; company_id: number; start_at: string; end_at: string; value_precision: number; tv_enabled: number };
+export type Challenge = { id: number; public_id: string; company_id: number; start_at: string; end_at: string; value_precision: number; tv_enabled: number; goal_value: number | null };
 type StoredSettings = { settings_json: string; revision: string };
 
 export const getChallengeSettings = (db: Db, challengeId: number): Promise<StoredSettings | null> =>
   db.prepare('SELECT settings_json, revision FROM challenge_settings WHERE gamification_id = ?').bind(challengeId).first<StoredSettings>();
 
-async function listMembers(db: Db, challengeId: number): Promise<Member[]> {
-  const { results } = await db.prepare(`SELECT p.id, p.participant_code AS code, p.full_name AS fullName, m.zone, m.active
-    FROM challenge_members m JOIN participants p ON p.id = m.participant_id
+export async function listMembers(db: Db, challengeId: number): Promise<Member[]> {
+  const { results } = await db.prepare(`SELECT p.id, p.participant_code AS code, p.full_name AS fullName, COALESCE(t.name,m.zone) AS zone, m.active, m.role, m.team_id AS teamId, t.color AS teamColor
+    FROM challenge_members m JOIN participants p ON p.id = m.participant_id LEFT JOIN company_teams t ON t.public_id=m.team_id
     WHERE m.gamification_id = ? ORDER BY p.full_name`)
     .bind(challengeId).all<Omit<Member, 'active'> & { active: number }>();
-  return results.map((item: Omit<Member, 'active'> & { active: number }) => ({ ...item, active: item.active === 1 }));
+  const enriched=results.map((item: Omit<Member, 'active'> & { active: number }) => ({ ...item, active: item.active === 1 }));
+  const [careers,awards]=await Promise.all([
+    db.prepare("SELECT r.participant_id,COUNT(*) AS played,COALESCE(SUM(r.position=1),0) AS won FROM participant_results r JOIN data_updates u ON u.id=r.update_id JOIN gamifications g ON g.id=u.gamification_id WHERE r.participant_id IN (SELECT participant_id FROM challenge_members WHERE gamification_id=?) AND g.id<>? AND g.status='closed' AND u.id=(SELECT id FROM data_updates WHERE gamification_id=g.id AND status='published' ORDER BY id DESC LIMIT 1) GROUP BY r.participant_id").bind(challengeId,challengeId).all<{participant_id:number;played:number;won:number}>(),
+    db.prepare('SELECT participant_id,badge_id FROM manual_badge_awards WHERE gamification_id=?').bind(challengeId).all<{participant_id:number;badge_id:string}>()
+  ]);
+  const careerMap=new Map(careers.results.map((c:{participant_id:number;played:number;won:number})=>[c.participant_id,c]));
+  for(const member of enriched) Object.assign(member,careerMap.get(member.id),{manualBadgeIds:awards.results.filter((a:{participant_id:number})=>a.participant_id===member.id).map((a:{badge_id:string})=>a.badge_id)});
+  return enriched;
 }
 
 async function publications(db: Db, challengeId: number) {
@@ -52,6 +59,30 @@ const hexDigest = async (value: string | ArrayBuffer): Promise<string> => Array.
 const maxWorkbookBytes = 4 * 1024 * 1024;
 const workbookPartBytes = 128 * 1024;
 const xlsxMimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+/** Close from saved cumulative metrics; never add a period workbook a second time. */
+export async function finalizeChallenge(db:Db,challengeId:number):Promise<void>{
+  const challenge=await db.prepare('SELECT * FROM gamifications WHERE id=?').bind(challengeId).first<Challenge & {status:string}>();
+  if(!challenge || challenge.status!=='active')return;
+  const stored=await getChallengeSettings(db,challengeId);if(!stored)return;
+  const settings=parseChallengeSettings(JSON.parse(stored.settings_json));if(!settings.rules.length)return;
+  const past=await publications(db,challengeId);const latest=past.history[0];
+  if(!latest?.projection || latest.projection.final)return;
+  const roster=await listMembers(db,challengeId);
+  const keys=['id_participante','nombre','fecha_datos','zona_equipo',...settings.metrics.map(m=>m.key)];
+  const date=new Date().toISOString().slice(0,10)<challenge.end_at?new Date().toISOString().slice(0,10):challenge.end_at;
+  const rows=roster.filter(m=>m.active).map(m=>({id_participante:m.code,nombre:m.fullName,fecha_datos:date,zona_equipo:m.zone,...Object.fromEntries(settings.metrics.map(metric=>[metric.key,latest.entries.get(m.id)?.metrics[metric.key]??0]))}));
+  const result=calculatePublication({sourceName:'Cierre del reto',mode:'accumulated',allowDecreases:true,headers:keys,rows},{...settings,columns:{},missions:settings.missions.filter(m=>m.start<=date).map(m=>({...m,end:m.end>date?date:m.end}))},roster,past.history,{start:challenge.start_at,end:challenge.end_at,today:date,precision:challenge.value_precision,closed:true,goal:challenge.goal_value==null?null:challenge.goal_value/10**challenge.value_precision});
+  if(!result.ok)throw Error(result.errors.join(' '));
+  const id=crypto.randomUUID();const scale=10**challenge.value_precision;const headers=JSON.stringify(['Zona',...settings.metrics.map(m=>m.label)]);
+  const statements=[db.prepare(`INSERT OR IGNORE INTO data_updates(public_id,gamification_id,published_at,value_precision,field_headers_json,data_date,source_name,projection_json,preview_token)
+    SELECT ?,id,?,value_precision,?,?,?, ?,? FROM gamifications WHERE id=? AND status='active' AND ?=(SELECT public_id FROM data_updates WHERE gamification_id=? AND status='published' ORDER BY id DESC LIMIT 1)`)
+    .bind(id,new Date().toISOString(),headers,date,'Cierre del reto',JSON.stringify(result.projection),'final:'+past.latestId+':'+id,challengeId,past.latestId,challengeId)];
+  for(let offset=0;offset<result.entries.length;offset+=100){const entries=result.entries.slice(offset,offset+100).map((e,i)=>[e.id,Math.round(e.score*scale),e.position,{Zona:e.zone,...Object.fromEntries(settings.metrics.map(m=>[m.label,String(e.metrics[m.key]??0)]))},e,offset+i]);
+    statements.push(db.prepare(`INSERT INTO participant_results(update_id,participant_id,score_value,position,custom_fields_json,calculation_json,sort_order) SELECT u.id,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]'),json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]') FROM data_updates u CROSS JOIN json_each(?) j WHERE u.public_id=?`).bind(JSON.stringify(entries),id));}
+  statements.push(db.prepare('DELETE FROM rankings WHERE gamification_id=? AND EXISTS(SELECT 1 FROM data_updates WHERE public_id=?)').bind(challengeId,id),db.prepare('INSERT INTO rankings(gamification_id,participant_id,score_value,custom_fields_json) SELECT u.gamification_id,r.participant_id,r.score_value,r.custom_fields_json FROM participant_results r JOIN data_updates u ON u.id=r.update_id WHERE u.public_id=?').bind(id));
+  await db.batch(statements);
+}
 
 export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requireAdmin: (context: AppContext) => Promise<Admin>,
   findChallenge: (db: Db, publicId: string) => Promise<Challenge | null>): void {
@@ -113,6 +144,10 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     const fullName = body?.['fullName'];
     const zone = body?.['zone'];
     const active = body?.['active'];
+    const role = typeof body?.['role'] === 'string' ? body['role'].trim().slice(0,80) : 'Comercial';
+    const teamId = typeof body?.['teamId'] === 'string' && body['teamId'] ? body['teamId'] : null;
+    const team = teamId ? await c.env.DB.prepare('SELECT name FROM company_teams WHERE public_id=? AND company_id=?').bind(teamId,access.challenge.company_id).first<{name:string}>() : null;
+    if(teamId && !team) return c.json({error:'Equipo no válido para esta empresa.'},400);
     if (!code || code.length > 128 || typeof fullName !== 'string' || !fullName.trim() || fullName.length > 160 ||
         typeof zone !== 'string' || zone.length > 80 || typeof active !== 'boolean') {
       return c.json({ error: 'Revisa el código, el nombre y la zona.' }, 400);
@@ -121,10 +156,10 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO participants (company_id, participant_code, full_name) VALUES (?, ?, ?)
         ON CONFLICT(company_id, participant_code) DO UPDATE SET full_name = excluded.full_name`).bind(companyId, code, fullName.trim()),
-      c.env.DB.prepare(`INSERT INTO challenge_members (gamification_id, participant_id, zone, active)
-        SELECT ?, id, ?, ? FROM participants WHERE company_id = ? AND participant_code = ?
-        ON CONFLICT(gamification_id, participant_id) DO UPDATE SET zone = excluded.zone, active = excluded.active`)
-        .bind(id, zone.trim(), Number(active), companyId, code),
+      c.env.DB.prepare(`INSERT INTO challenge_members (gamification_id, participant_id, zone, active, team_id, role)
+        SELECT ?, id, ?, ?, ?, ? FROM participants WHERE company_id = ? AND participant_code = ?
+        ON CONFLICT(gamification_id, participant_id) DO UPDATE SET zone = excluded.zone, active = excluded.active, team_id=excluded.team_id, role=excluded.role`)
+        .bind(id, team?.name ?? zone.trim(), Number(active), teamId, role, companyId, code),
       c.env.DB.prepare('UPDATE challenge_settings SET revision = ? WHERE gamification_id = ?').bind(crypto.randomUUID(), id),
     ]);
     return c.json({ members: await listMembers(c.env.DB, id) });
@@ -180,14 +215,15 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
       .bind(await hexDigest(token)).first<{ id: number; title: string; value_precision: number; ranking_unit: string;
         goal_value: number | null; goal_unit: string | null; settings_json: string | null }>();
     if (!challenge) return c.json({ error: 'Pantalla no disponible.' }, 404);
-    const settings = challenge.settings_json ? JSON.parse(challenge.settings_json) as ChallengeSettings : emptySettings;
+    const settings = challenge.settings_json ? parseChallengeSettings(JSON.parse(challenge.settings_json)) : emptySettings;
     type TvEntry = { participant_code: string; full_name: string; position: number; score_value: number };
     const [ranking, latest] = await Promise.all([
-      db.prepare(`SELECT p.participant_code, p.full_name, r.score_value, RANK() OVER (ORDER BY r.score_value DESC) AS position
+      db.prepare(`SELECT p.participant_code, p.full_name, r.score_value, COALESCE(saved.position,RANK() OVER (ORDER BY r.score_value DESC)) AS position
         FROM rankings r JOIN participants p ON p.id = r.participant_id
+        LEFT JOIN participant_results saved ON saved.participant_id=p.id AND saved.update_id=(SELECT id FROM data_updates WHERE gamification_id=r.gamification_id AND status='published' ORDER BY id DESC LIMIT 1)
         LEFT JOIN challenge_members m ON m.gamification_id = r.gamification_id AND m.participant_id = p.id
         WHERE r.gamification_id = ? AND COALESCE(m.active, 1) = 1
-        ORDER BY r.score_value DESC, p.full_name LIMIT ?`).bind(challenge.id, settings.tvLimit ?? 10).all<TvEntry>(),
+        ORDER BY r.score_value DESC,saved.sort_order, p.full_name LIMIT ?`).bind(challenge.id, settings.tvLimit ?? 10).all<TvEntry>(),
       db.prepare(`SELECT u.published_at, u.projection_json,
         (SELECT COALESCE(SUM(score_value), 0) FROM rankings WHERE gamification_id = u.gamification_id) AS ranking_total
         FROM data_updates u WHERE u.gamification_id = ? AND u.status = 'published' ORDER BY u.id DESC LIMIT 1`)
@@ -198,11 +234,12 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     const entries = ranking.results.map((entry: TvEntry) => ({ position: entry.position, score: entry.score_value / scale,
       name: settings.anonymousFrom !== null && entry.position >= settings.anonymousFrom ? `Participante ${entry.position}` : entry.full_name }));
     return c.json({ title: challenge.title, rankingUnit: challenge.ranking_unit, valuePrecision: challenge.value_precision,
-      updatedAt: latest?.published_at ?? null, seconds: settings.tvInterval ?? 9, ranking: entries,
-      goal: challenge.goal_value === null ? null : challenge.goal_value / scale, goalUnit: challenge.goal_unit,
-      goalTotal: projection?.goalTotal ?? (latest?.ranking_total ?? 0) / scale,
-      teams: projection?.teams.map(({ name, average }) => ({ name, average })) ?? [],
+      updatedAt: latest?.published_at ?? null, seconds: settings.tvInterval ?? 9, ranking: settings.rankingMode==='teams'?[]:entries,rankingMode:settings.rankingMode??(settings.showTeams?'both':'individual'),
+      goal: (settings.goalMetric&&settings.hiddenMetrics.includes(settings.goalMetric)) || challenge.goal_value === null ? null : challenge.goal_value / scale, goalUnit: challenge.goal_unit,
+      goalTotal:settings.goalMetric&&settings.hiddenMetrics.includes(settings.goalMetric)?0:projection?.goalTotal ?? (latest?.ranking_total ?? 0) / scale,
+      teams: settings.showTeams ? projection?.teams.map(({ name, average }) => ({ name, average })) ?? [] : [],
       news: projection?.news.flatMap((item) => {
+        if((item.missionId&&settings.missions.some(m=>m.id===item.missionId&&settings.hiddenMetrics.includes(m.metric)))||(item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&settings.hiddenMetrics.includes(b.metric))))return [];
         const index = ranking.results.findIndex((entry: TvEntry) => entry.participant_code === item.code);
         const published = ranking.results[index] as TvEntry | undefined;
         const visible = entries[index];
@@ -235,12 +272,13 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     }
     const stored = await getChallengeSettings(db, challenge.id);
     if (!stored) return c.json({ error: 'Configura las reglas de puntos del reto antes de importar.' }, 409);
-    const settings = JSON.parse(stored.settings_json) as ChallengeSettings;
+    let settings = parseChallengeSettings(JSON.parse(stored.settings_json));
+    if(body['columns']) { try { settings=parseChallengeSettings({...settings,columns:body['columns']}); } catch(error) { return c.json({error:error instanceof Error?error.message:'Mapeo no válido.'},400); } }
     const [members, past] = await Promise.all([listMembers(db, challenge.id), publications(db, challenge.id)]);
-    const bounds = { start: challenge.start_at, end: challenge.end_at, precision: challenge.value_precision, today: new Date().toISOString().slice(0, 10) };
+    const bounds = { start: challenge.start_at, end: challenge.end_at, precision: challenge.value_precision, goal:challenge.goal_value==null?null:challenge.goal_value/10**challenge.value_precision, today: new Date().toISOString().slice(0, 10) };
     const result = calculatePublication(body['input'], settings, members, past.history, bounds);
     if (!result.ok) return c.json({ errors: result.errors, warnings: result.warnings }, 422);
-    const proof = await hexDigest(JSON.stringify([challenge.public_id, stored.revision, past.latestId, bounds, result.input]));
+    const proof = await hexDigest(JSON.stringify([challenge.public_id, stored.revision, past.latestId, bounds, settings.columns, result.input]));
     if (!publish) return c.json({ previewToken: proof, ...result, input: undefined });
     if (token !== proof) return c.json({ error: 'El reto cambió desde la vista previa. Vuelve a validar el archivo.' }, 409);
     const workbook = form?.get('workbook');

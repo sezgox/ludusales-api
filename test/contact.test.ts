@@ -22,6 +22,7 @@ const authEnv = (): Env => ({
 
 const seedAuthDb = async (): Promise<void> => {
   const statements = [
+    'CREATE TABLE IF NOT EXISTS company_session_revisions(company_id INTEGER PRIMARY KEY REFERENCES companies(id) ON DELETE CASCADE,revision TEXT NOT NULL)',
     `CREATE TABLE IF NOT EXISTS companies (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       public_id TEXT NOT NULL,

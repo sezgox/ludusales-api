@@ -654,3 +654,69 @@ const webp = (width: number, height: number): ArrayBuffer => {
 const writeAscii = (bytes: Uint8Array, offset: number, value: string): void => {
   for (let index = 0; index < value.length; index += 1) bytes[offset + index] = value.charCodeAt(index);
 };
+
+describe('admin workspace',()=>{
+  it('isolates drafts, detects stale revisions and publishes atomically without recalculating results',async()=>{
+    const owner=await login('OWNER-LOCAL-2026');const company=await login('DEMO-ACCESS-2026');
+    const challenge=await createGamification(owner,demoCompanyId,'Original');
+    await request('/superuser/gamifications/'+challenge.publicId+'/activate',owner,{method:'POST',json:{}});
+    const base='/superuser/gamifications/'+challenge.publicId;
+    expect((await request(base+'/configuration-draft',company)).status).toBe(403);
+    const draft=await (await request(base+'/configuration-draft',owner)).json() as {document:{general:ReturnType<typeof gamificationPayload>;settings:import('../src/challenge-settings').ChallengeSettings;prizes:unknown[]};revision:string};
+    draft.document.general.title='Título nuevo';draft.document.settings.rankingMode='individual';
+    const saved=await request(base+'/configuration-draft',owner,{method:'PUT',json:draft});
+    expect(saved.status).toBe(200);const revision=(await saved.json() as {revision:string}).revision;
+    expect((await request(base+'/configuration-draft',owner,{method:'PUT',json:draft})).status).toBe(409);
+    const detail='/companies/'+demoCompanyId+'/gamifications/'+challenge.publicId;
+    expect((await (await request(detail,company)).json() as {gamification:{title:string}}).gamification.title).toBe('Reto de prueba');
+    const publication=await request(base+'/publish-configuration',owner,{method:'POST',json:{revision}});
+    expect(publication.status).toBe(200);const published=await publication.json() as {revision:string};
+    expect((await (await request(detail,company)).json() as {gamification:{title:string}}).gamification.title).toBe('Título nuevo');
+    const result=await testEnv.DB.prepare('SELECT COUNT(*) AS count FROM data_updates WHERE gamification_id=(SELECT id FROM gamifications WHERE public_id=?)').bind(challenge.publicId).first<{count:number}>();
+    expect(result?.count).toBe(0);
+    expect((await request(base+'/publish-configuration',owner,{method:'POST',json:{revision:published.revision}})).status).toBe(200);
+  });
+  it('requires valid company teams to activate a team challenge',async()=>{
+    const owner=await login('OWNER-LOCAL-2026');const challenge=await createGamification(owner,demoCompanyId,'Equipos');const base='/superuser/gamifications/'+challenge.publicId;
+    const draft=await (await request(base+'/configuration-draft',owner)).json() as {document:{settings:import('../src/challenge-settings').ChallengeSettings};revision:string};
+    draft.document.settings.rankingMode='teams';
+    const saved=await (await request(base+'/configuration-draft',owner,{method:'PUT',json:draft})).json() as {revision:string};
+    expect((await request(base+'/publish-configuration',owner,{method:'POST',json:saved})).status).toBe(200);
+    expect((await request(base+'/challenge-members/member-1',owner,{method:'PUT',json:{fullName:'Ana',zone:'',active:true}})).status).toBe(200);
+    expect((await request(base+'/activate',owner,{method:'POST',json:{}})).status).toBe(409);
+    const teamId=crypto.randomUUID();
+    expect((await request('/superuser/companies/'+demoCompanyId+'/teams/'+teamId,owner,{method:'PUT',json:{name:'Norte',color:'#1e7a3c'}})).status).toBe(200);
+    expect((await request(base+'/challenge-members/member-1',owner,{method:'PUT',json:{fullName:'Ana',zone:'Norte',teamId,role:'Responsable',active:true}})).status).toBe(200);
+    expect((await request(base+'/activate',owner,{method:'POST',json:{}})).status).toBe(200);
+  });
+  it('revokes previous company sessions when rotating its shared code',async()=>{
+    const owner=await login('OWNER-LOCAL-2026');const old=await login('DEMO-ACCESS-2026');
+    const response=await request('/superuser/companies/'+demoCompanyId+'/access-code',owner,{method:'POST',json:{}});
+    expect(response.status).toBe(200);const body=await response.json() as {accessCode:string};expect(body.accessCode.length).toBeGreaterThanOrEqual(20);
+    expect((await request('/auth/me',old)).status).toBe(401);
+    const fresh=await login(body.accessCode);expect((await request('/auth/me',fresh)).status).toBe(200);
+    expect((await request('/auth/me',owner)).status).toBe(200);
+  });
+});
+
+describe('challenge finalization',()=>{
+ it('finalizes saved metrics once, awards closing badges and preserves original uploads',async()=>{
+   const owner=await login('OWNER-LOCAL-2026');const today=new Date().toISOString().slice(0,10);
+   const start=new Date(Date.now()-10*86400000).toISOString().slice(0,10);const end=new Date(Date.now()+10*86400000).toISOString().slice(0,10);
+   const created=await request('/superuser/companies/'+demoCompanyId+'/gamifications',owner,{method:'POST',json:{...gamificationPayload('Cierre'),startAt:start,endAt:end,valuePrecision:0,goal:null}});
+   const challenge=(await created.json() as {gamification:{publicId:string}}).gamification;const base='/superuser/gamifications/'+challenge.publicId;
+   await request(base+'/challenge-settings',owner,{method:'PUT',json:{metrics:[{key:'ventas',label:'Ventas',kind:'sum',integer:true}],rules:[{metric:'ventas',label:'Ventas',rate:10}],badges:[{id:'champion',title:'Campeón',description:'Ganar',rarity:'legendary',points:50,rule:'won',metric:'',threshold:1,active:true}]}});
+   await request(base+'/challenge-members/a',owner,{method:'PUT',json:{fullName:'Ana',zone:'',active:true}});
+   await request(base+'/activate',owner,{method:'POST',json:{}});
+   const input={sourceName:'original.xlsx',mode:'period',headers:['id_participante','nombre','fecha_datos','ventas'],rows:[{id_participante:'a',nombre:'Ana',fecha_datos:today,ventas:3}]};
+   const previewResponse=await request(base+'/master-preview',owner,{method:'POST',json:{input}});expect(previewResponse.status).toBe(200);
+   const preview=await previewResponse.json() as {previewToken:string};
+   expect((await request(base+'/master-publications',owner,{method:'POST',json:{input,previewToken:preview.previewToken}})).status).toBe(201);
+   const close=await request(base+'/deactivate',owner,{method:'POST',json:{}});expect(close.status).toBe(200);
+   const detail=await (await request('/companies/'+demoCompanyId+'/gamifications/'+challenge.publicId,owner)).json() as {gamification:{ranking:Array<{score:string}>}};
+   expect(Number(detail.gamification.ranking[0].score)).toBe(80);
+   await runGamificationMaintenance(testEnv,new Date());
+   const updates=await testEnv.DB.prepare('SELECT COUNT(*) AS count FROM data_updates WHERE gamification_id=(SELECT id FROM gamifications WHERE public_id=?)').bind(challenge.publicId).first<{count:number}>();
+   expect(updates?.count).toBe(2);
+ });
+});

@@ -14,13 +14,14 @@ function randomIndex(count: number): number {
   return buffer[0]! % count;
 }
 
-function winners(prize: Prize, eligible: Candidate[]): Candidate[] {
+function winners(prize: Prize, eligible: Candidate[], winningZones?:string[]): Candidate[] {
   switch (prize.kind) {
-    case 'position': return eligible.filter(({ position }) => position === prize.ranking_position).slice(0, 1);
+    case 'position': return eligible.filter(({ position }) => position === prize.ranking_position);
     case 'milestone': return eligible.filter(({ score }) => score >= Number(prize.parameter));
     case 'raffle': return eligible.length ? [eligible[randomIndex(eligible.length)]!] : [];
     case 'zone': {
       if (prize.parameter) return eligible.filter(({ zone }) => zone === prize.parameter);
+      if(winningZones?.length)return eligible.filter(c=>winningZones.includes(c.zone));
       const totals = new Map<string, { total: number; members: number }>();
       for (const { zone, score } of eligible) {
         if (!zone) continue;
@@ -32,7 +33,7 @@ function winners(prize: Prize, eligible: Candidate[]): Candidate[] {
       return eligible.filter(({ zone }) => zone === leader);
     }
     case 'special': {
-      const merit = ({ calculation }: Candidate) => prize.parameter === 'improved' ? calculation?.positionChange ?? 0
+      const merit = ({ calculation }: Candidate) => prize.parameter === 'improved' ? calculation?.positionChangeFromStart ?? calculation?.positionChange ?? 0
         : prize.parameter === 'missions' ? calculation?.missionAwards.length ?? 0 : calculation?.metrics[prize.parameter] ?? 0;
       const first = eligible.filter((candidate) => merit(candidate) > 0).sort((a, b) => merit(b) - merit(a))[0];
       return first ? [first] : [];
@@ -41,9 +42,9 @@ function winners(prize: Prize, eligible: Candidate[]): Candidate[] {
 }
 
 export async function confirmPrize(db: Env['DB'], prize: Prize, administrator: string): Promise<'confirmed' | 'no_data' | 'no_winner' | 'stale'> {
-  const update = await db.prepare(`SELECT u.id, u.value_precision FROM data_updates u JOIN gamifications g ON g.id = u.gamification_id
+  const update = await db.prepare(`SELECT u.id, u.value_precision,u.projection_json FROM data_updates u JOIN gamifications g ON g.id = u.gamification_id
     WHERE u.gamification_id = ? AND u.status = 'published' AND g.status = 'closed' ORDER BY u.id DESC LIMIT 1`)
-    .bind(prize.gamification_id).first<{ id: number; value_precision: number }>();
+    .bind(prize.gamification_id).first<{ id: number; value_precision: number;projection_json:string|null }>();
   if (!update) return 'no_data';
   const alreadyConfirmed = await db.prepare('SELECT 1 FROM prize_decisions WHERE prize_public_id = ? AND update_id = ?')
     .bind(prize.public_id, update.id).first();
@@ -57,7 +58,8 @@ export async function confirmPrize(db: Env['DB'], prize: Prize, administrator: s
     return { id: row.participant_id, score: row.score_value / scale, position: row.position, calculation,
       zone: calculation?.zone ?? fields.Zona ?? fields.Zone ?? '' };
   }).filter(({ calculation }) => calculation?.eligible !== false);
-  const selected = winners(prize, eligible);
+  const projection=update.projection_json?JSON.parse(update.projection_json) as {teams?:Array<{name:string;position:number}>}:null;
+  const selected = winners(prize, eligible,projection?.teams?.filter(t=>t.position===1).map(t=>t.name));
   if (!selected.length) return 'no_winner';
 
   const result = await db.prepare(`INSERT OR IGNORE INTO prize_decisions (prize_public_id, update_id, kind, winners_json, pool_size, administrator_public_id, decided_at)

@@ -97,3 +97,45 @@ describe('Excel maestro', () => {
     expect(second.projection.duels[2]).toMatchObject({ left: ['demo-2'], right: ['demo-4'], leftScore: 3, rightScore: 3, status: 'closed' });
   });
 });
+
+describe('admin calculation extensions',()=>{
+  it('awards collective milestones once and excludes their points from goal progress',()=>{
+    const config=parseChallengeSettings({...settings,milestones:[{id:'75',percentage:75,points:100,reward:'Bonus'}],goalMetric:'importe_vendido',badges:[],missions:[],streak:null});
+    const input=sheet('2026-11-18',[12,8,5],4);
+    const first=calculatePublication(input,config,roster,[],{...bounds,goal:4000});
+    if(!first.ok)throw Error(first.errors.join(' '));
+    expect(first.projection.goalTotal).toBe(3200);expect(first.entries.every(e=>e.milestoneAwards?.length===1)).toBe(true);
+    const past=[{date:first.projection.dataDate,entries:new Map(first.entries.map(e=>[e.id,e])),projection:first.projection}];
+    const second=calculatePublication(sheet('2026-11-19',[12,8,5],4),config,roster,past,{...bounds,goal:4000});
+    if(!second.ok)throw Error(second.errors.join(' '));
+    expect(second.entries.find(e=>e.code==='demo-8')?.score).toBe(first.entries.find(e=>e.code==='demo-8')?.score);
+    expect(second.projection.goalTotal).toBe(3200);
+    const again=calculatePublication(input,config,roster,[],{...bounds,goal:4000});
+    expect(again.ok&&again.entries.find(e=>e.code==='demo-8')?.score).toBe(first.entries.find(e=>e.code==='demo-8')?.score);
+  });
+  it('uses configured tie breakers for distinct places and retains true tied places',()=>{
+    const config=parseChallengeSettings({...settings,rules:[{metric:'ventas_cerradas',label:'Ventas',rate:0}],badges:[],missions:[],streak:null,tieBreakers:['ventas_estrategicas']});
+    const result=calculatePublication(sheet('2026-11-18',[12,8,5],4),config,roster,[],bounds);
+    if(!result.ok)throw Error(result.errors.join(' '));
+    expect(result.entries.find(e=>e.code==='demo-8')?.position).toBe(1);
+    expect(result.entries.filter(e=>e.code!=='demo-8').every(e=>e.position===2)).toBe(true);
+  });
+});
+
+describe('badge publication boundaries',()=>{
+ it('does not grant weekly or closing awards on the first upload and preserves inactive awards',()=>{
+  const config=parseChallengeSettings({...settings,missions:[],streak:null,badges:[
+   {id:'weekly',title:'Escalador',description:'Cada semana',rarity:'legendary',points:50,rule:'weekly',threshold:0,active:true},
+   {id:'won',title:'Campeón',description:'Cierre',rarity:'legendary',points:50,rule:'won',threshold:1,active:true},
+   {id:'points',title:'Primero',description:'Umbral',rarity:'common',points:5,rule:'points',threshold:1,active:true}
+  ]});
+  const first=calculatePublication(sheet('2026-11-18',[12,8,5],4),config,roster,[],bounds);
+  if(!first.ok)throw Error(first.errors.join(' '));
+  expect(first.entries.every(e=>e.badges.every(b=>b.id==='points'))).toBe(true);
+  const inactive={...config,badges:config.badges.map(b=>({...b,active:false}))};
+  const past=[{date:first.projection.dataDate,entries:new Map(first.entries.map(e=>[e.id,e])),projection:first.projection}];
+  const next=calculatePublication(sheet('2026-11-19',[12,8,5],4),inactive,roster,past,bounds);
+  if(!next.ok)throw Error(next.errors.join(' '));
+  expect(next.entries.every(e=>e.badges.some(b=>b.id==='points'))).toBe(true);
+ });
+});
