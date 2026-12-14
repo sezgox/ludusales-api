@@ -1573,7 +1573,9 @@ const serializeRanking = (row: RankingRow, precision: number, env: Env, requestU
     scoreChange: entry ? entry.scoreChange?.toFixed(precision) ?? null : row.score_change === null ? null : formatDecimal(row.score_change, precision),
     customFields: Object.fromEntries(Object.entries(parseStoredFieldValues(row.custom_fields_json)).filter(([key]) => !hidden.has(key))),
     calculation: entry ? { positionChangeFromStart:entry.positionChangeFromStart??0, teamId:entry.teamId,teamName:entry.zone,teamColor:entry.teamColor, weekPoints: entry.weekPoints, distance: entry.distance, streak: entry.streak, eligible: entry.eligible,
-      minimumsMissing: privacy?entry.minimumsMissing.map(label=>privacy.minimums.some(m=>privacy.hiddenMetrics.includes(m.metric)&&m.label===label)?'Requisito privado':label):entry.minimumsMissing, breakdown: entry.breakdown, badgeIds: entry.badges.map(({ id }) => id) } : null,
+      minimumsMissing: privacy?entry.minimumsMissing.map(label=>privacy.minimums.some(m=>privacy.hiddenMetrics.includes(m.metric)&&label.startsWith(m.label))?'Requisito privado':label):entry.minimumsMissing,
+      breakdown: entry.breakdown, badgeIds: entry.badges.map(({ id }) => id), badgeAwards: entry.badges,
+      missionAwards: entry.missionAwards } : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1584,24 +1586,30 @@ function portalCalculation(settings: ChallengeSettings, projection: Projection |
   const hidden=new Set(isCompany?settings.hiddenMetrics:[]);
   const visibleMissions=settings.missions.filter(m=>!hidden.has(m.metric));
   const safeProjection = projection ? { ...projection,goalTotal:settings.goalMetric&&hidden.has(settings.goalMetric)?0:projection.goalTotal,
-    teams: projection.teams.map((team) => ({ ...team, members:team.members?.flatMap(m=>{const safe=names.get(m.code);return safe?[{...m,code:safe.participantCode,name:safe.fullName}]:[];}),mvpCode: names.get(team.mvpCode)?.participantCode ?? '' })),
+    teams: projection.teams.map((team) => ({ ...team, imageUrl:team.imageKey?assetUrlFromKey(team.imageKey):undefined, members:team.members?.flatMap(m=>{const safe=names.get(m.code);return safe?[{...m,code:safe.participantCode,name:safe.fullName}]:[];}),mvpCode: names.get(team.mvpCode)?.participantCode ?? '' })),
     missions: projection.missions.filter(m=>visibleMissions.some(v=>v.id===m.id)).map(({ winners, leaders, ...mission }) => ({ ...mission, winnerCount: winners.length,
-      leaders: leaders.map((leader) => ({ ...leader, key: settings.missions.find(({ id }) => id === mission.id)?.kind === 'zones'
+      winners:winners.flatMap(id=>{const index=rows.findIndex(r=>r.participant_id===id);const person=ranking[index];return person?[{code:person.participantCode,name:person.fullName}]:[];}),
+      leaders: leaders.map((leader) => ({ ...leader,code:names.get(leader.key)?.participantCode, key: settings.missions.find(({ id }) => id === mission.id)?.kind === 'zones'
         ? leader.key : names.get(leader.key)?.fullName ?? (isCompany ? 'Participante' : leader.key) })) })),
     duels: settings.showDuels ? (projection.duels ?? []).map((duel) => ({ ...duel,
       left: duel.left.map((code) => names.get(code)?.fullName ?? 'Participante'),
       right: duel.right.map((code) => names.get(code)?.fullName ?? 'Participante'),
     })) : [],
     news: projection.news.flatMap((item) => {
-      if((item.missionId&&!visibleMissions.some(m=>m.id===item.missionId)) || (item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&hidden.has(b.metric))))return [];
+      if((item.metric&&hidden.has(item.metric)) || (item.missionId&&!visibleMissions.some(m=>m.id===item.missionId)) || (item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&hidden.has(b.metric))))return [];
       const participant = item.code ? names.get(item.code) : undefined;
       if (isCompany && item.code && !participant) return [];
-      const row = item.code ? rows.find(({ participant_code }) => participant_code === item.code) : undefined;
-      const recordedName = row?.calculation_json ? (JSON.parse(row.calculation_json) as Entry).fullName : row?.full_name;
-      return [{ ...item, code: participant?.participantCode, text: recordedName && participant ? item.text.replace(recordedName, participant.fullName) : item.text }];
+      let text=item.text;
+      for (const row of rows) {
+        const safe=names.get(row.participant_code);
+        const recordedName=row.calculation_json?(JSON.parse(row.calculation_json) as Entry).fullName:row.full_name;
+        if (safe&&recordedName) text=text.replaceAll(recordedName,safe.fullName);
+      }
+      return [{ ...item, code: participant?.participantCode, relatedCode:item.relatedCode?names.get(item.relatedCode)?.participantCode:undefined, text }];
     }),
   } : null;
-  return { rules: settings.rules, metrics: settings.metrics.filter(m=>!hidden.has(m.key)).map(({ key, label }) => ({ key, label })), minimums: settings.minimums.map(m=>hidden.has(m.metric)?{...m,value:0,label:'Requisito privado'}:m),
+  return { pointsName:settings.pointsName??'Ludu Points',simulatorExample:Object.fromEntries(Object.entries(settings.simulatorExample??{}).filter(([key])=>!hidden.has(key))),dataIssueInstructions:settings.dataIssueInstructions,streak:settings.streak,
+    rules: settings.rules, metrics: settings.metrics.filter(m=>!hidden.has(m.key)).map(({ key, label }) => ({ key, label })), minimums: settings.minimums.map(m=>hidden.has(m.metric)?{...m,value:0,label:'Requisito privado'}:m),
     rankingMode:settings.rankingMode??(settings.showTeams?'both':'individual'),enabledPages:settings.enabledPages,milestones:settings.milestones,
     tieBreakers: settings.tieBreakers, missions: visibleMissions, badges: settings.badges.map(b=>({...b,description:hidden.has(b.metric)?'Condición privada del reto.':b.description,threshold:hidden.has(b.metric)?0:b.threshold,imageUrl:b.imageKey?assetUrlFromKey(b.imageKey):undefined})), showTeams: settings.showTeams, showDuels: settings.showDuels ?? false,
     tvInterval: settings.tvInterval, tvLimit: settings.tvLimit ?? 10, updateDays: settings.updateDays ?? [], projection: safeProjection };

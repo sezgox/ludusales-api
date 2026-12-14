@@ -57,7 +57,7 @@ describe('Excel maestro', () => {
     expect(marta).toMatchObject({ score: 278, position: 6, positionChange: 2, streak: 3, eligible: true,
       breakdown: [{ label: 'Ventas', points: 120 }, { label: 'Producto estratégico', points: 40 }, { label: 'Encuestas', points: 25 },
         { label: 'Insignias', points: 55 }, { label: 'Misiones', points: 30 }, { label: 'Racha', points: 8 }] });
-    expect(final.entries.get(7)?.minimumsMissing).toEqual(['Satisfacción mínima de 3,5']);
+    expect(final.entries.get(7)?.minimumsMissing).toEqual(['Satisfacción mínima de 3,5: 3 (mín. 3,5)']);
     expect(final.projection?.goalTotal).toBe(3200);
     expect(final.projection?.teams).toHaveLength(2);
     expect(final.projection?.missions[0]?.winners).toEqual([8]);

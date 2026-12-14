@@ -123,7 +123,7 @@ export function registerAdminRoutes(
     return c.json({
       teams: (
         await c.env.DB.prepare(
-          "SELECT public_id AS id,name,color FROM company_teams WHERE company_id=? ORDER BY name",
+          "SELECT public_id AS id,name,color,image_key AS imageKey FROM company_teams WHERE company_id=? ORDER BY name",
         )
           .bind(a.id)
           .all()
@@ -144,6 +144,8 @@ export function registerAdminRoutes(
     )
       return c.json({ error: "Nombre o color no válido." }, 400);
     const id = c.req.param("teamId");
+    const imageKey=body['imageKey']??null;
+    if(imageKey!==null && (typeof imageKey!=='string' || !(await c.env.DB.prepare('SELECT 1 FROM admin_media m JOIN gamifications g ON g.id=m.gamification_id WHERE m.object_key=? AND g.company_id=?').bind(imageKey,a.id).first()))) return c.json({error:'Imagen de equipo no válida.'},400);
     const existing = await c.env.DB.prepare(
       "SELECT company_id FROM company_teams WHERE public_id=?",
     )
@@ -154,8 +156,8 @@ export function registerAdminRoutes(
     try {
       await c.env.DB.batch([
         c.env.DB.prepare(
-          "INSERT INTO company_teams(public_id,company_id,name,color) VALUES(?,?,?,?) ON CONFLICT(public_id) DO UPDATE SET name=excluded.name,color=excluded.color",
-        ).bind(id, a.id, body["name"].trim(), body["color"]),
+          "INSERT INTO company_teams(public_id,company_id,name,color,image_key) VALUES(?,?,?,?,?) ON CONFLICT(public_id) DO UPDATE SET name=excluded.name,color=excluded.color,image_key=excluded.image_key",
+        ).bind(id, a.id, body["name"].trim(), body["color"],imageKey),
         c.env.DB.prepare(
           "UPDATE challenge_members SET zone=? WHERE team_id=?",
         ).bind(body["name"].trim(), id),
@@ -445,6 +447,8 @@ export function registerAdminRoutes(
         new Set(prizeInputs.map((p) => p.publicId)).size !== prizeInputs.length
       )
         throw Error("Premios repetidos.");
+      if (![1, 2, 3].every(position => prizeInputs.some(p => p.kind === 'position' && p.rankingPosition === position)))
+        throw Error('Configura los premios de los puestos 1, 2 y 3 antes de publicar.');
       const owned = async (key: unknown, old: unknown) =>
         key == null ||
         key === old ||
@@ -535,7 +539,7 @@ export function registerAdminRoutes(
       statements.push(
         db
           .prepare(
-            `UPDATE prizes SET ranking_position=NULL WHERE gamification_id=? AND ${guard}`,
+            `UPDATE prizes SET kind='special',ranking_position=NULL WHERE gamification_id=? AND ${guard}`,
           )
           .bind(a.challenge.id, a.challenge.id, revision),
       );

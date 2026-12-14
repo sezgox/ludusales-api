@@ -39,6 +39,9 @@ export type Duel = {
 };
 
 export type ChallengeSettings = {
+  pointsName?: string;
+  simulatorExample?: Record<string, number>;
+  dataIssueInstructions?: string;
   rankingMode?: RankingMode;
   enabledPages?: string[];
   milestones?: GoalMilestone[];
@@ -218,7 +221,10 @@ export function parseChallengeSettings(raw: unknown): ChallengeSettings {
   }).sort((a,b) => a.percentage-b.percentage);
   unique(milestones.map(x => x.id), 'Hitos');
   unique(milestones.map(x => String(x.percentage)), 'Porcentajes');
-  return { rankingMode, milestones, enabledPages: list(body['enabledPages'] ?? [...portalPages], 'Páginas', 8).map(x => oneOf(x, portalPages, 'Página')), metrics, rules, minimums, tieBreakers, missions, badges, columns, duels: [...bracket.values()],
+  const simulatorExample=Object.fromEntries(Object.entries(record(body.simulatorExample)??{}).map(([key,value])=>[metric(key),decimal(value,'Ejemplo del simulador')]));
+  return { pointsName:body.pointsName==null?'Ludu Points':string(body.pointsName,'Nombre de los puntos',60), simulatorExample,
+    dataIssueInstructions:body.dataIssueInstructions==null?'Avisa a tu responsable. Se revisa y se corrige en la siguiente actualización.':string(body.dataIssueInstructions,'Corrección de datos',600),
+    rankingMode, milestones, enabledPages: list(body['enabledPages'] ?? [...portalPages], 'Páginas', 8).map(x => oneOf(x, portalPages, 'Página')), metrics, rules, minimums, tieBreakers, missions, badges, columns, duels: [...bracket.values()],
     streak: streak ? { length: whole(streak['length'], 'Longitud de racha', 1, 50), points: decimal(streak['points'], 'Bonus de racha') } : null,
     goalMetric: body.goalMetric === null ? null : metric(body.goalMetric),
     mode: oneOf(body.mode, ['accumulated', 'period'], 'Modo de importación'),

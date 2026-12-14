@@ -663,6 +663,7 @@ describe('admin workspace',()=>{
     const base='/superuser/gamifications/'+challenge.publicId;
     expect((await request(base+'/configuration-draft',company)).status).toBe(403);
     const draft=await (await request(base+'/configuration-draft',owner)).json() as {document:{general:ReturnType<typeof gamificationPayload>;settings:import('../src/challenge-settings').ChallengeSettings;prizes:unknown[]};revision:string};
+    draft.document.prizes=[1,2,3].map(rankingPosition=>({name:'Premio '+rankingPosition,kind:'position',rankingPosition}));
     draft.document.general.title='Título nuevo';draft.document.settings.rankingMode='individual';
     const saved=await request(base+'/configuration-draft',owner,{method:'PUT',json:draft});
     expect(saved.status).toBe(200);const revision=(await saved.json() as {revision:string}).revision;
@@ -675,10 +676,19 @@ describe('admin workspace',()=>{
     const result=await testEnv.DB.prepare('SELECT COUNT(*) AS count FROM data_updates WHERE gamification_id=(SELECT id FROM gamifications WHERE public_id=?)').bind(challenge.publicId).first<{count:number}>();
     expect(result?.count).toBe(0);
     expect((await request(base+'/publish-configuration',owner,{method:'POST',json:{revision:published.revision}})).status).toBe(200);
+    const updatedDraft=await (await request(base+'/configuration-draft',owner)).json() as typeof draft;
+    updatedDraft.document.prizes=updatedDraft.document.prizes.slice(0,2);
+    const invalid=await (await request(base+'/configuration-draft',owner,{method:'PUT',json:updatedDraft})).json() as {revision:string};
+    expect((await request(base+'/publish-configuration',owner,{method:'POST',json:invalid})).status).toBe(400);
+    updatedDraft.revision=invalid.revision;
+    updatedDraft.document.prizes=draft.document.prizes;
+    const corrected=await (await request(base+'/configuration-draft',owner,{method:'PUT',json:updatedDraft})).json() as {revision:string};
+    expect((await request(base+'/publish-configuration',owner,{method:'POST',json:corrected})).status).toBe(200);
   });
   it('requires valid company teams to activate a team challenge',async()=>{
     const owner=await login('OWNER-LOCAL-2026');const challenge=await createGamification(owner,demoCompanyId,'Equipos');const base='/superuser/gamifications/'+challenge.publicId;
-    const draft=await (await request(base+'/configuration-draft',owner)).json() as {document:{settings:import('../src/challenge-settings').ChallengeSettings};revision:string};
+    const draft=await (await request(base+'/configuration-draft',owner)).json() as {document:{prizes:unknown[];settings:import('../src/challenge-settings').ChallengeSettings};revision:string};
+    draft.document.prizes=[1,2,3].map(rankingPosition=>({name:'Premio '+rankingPosition,kind:'position',rankingPosition}));
     draft.document.settings.rankingMode='teams';
     const saved=await (await request(base+'/configuration-draft',owner,{method:'PUT',json:draft})).json() as {revision:string};
     expect((await request(base+'/publish-configuration',owner,{method:'POST',json:saved})).status).toBe(200);

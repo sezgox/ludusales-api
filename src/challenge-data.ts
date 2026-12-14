@@ -12,7 +12,7 @@ export const getChallengeSettings = (db: Db, challengeId: number): Promise<Store
   db.prepare('SELECT settings_json, revision FROM challenge_settings WHERE gamification_id = ?').bind(challengeId).first<StoredSettings>();
 
 export async function listMembers(db: Db, challengeId: number): Promise<Member[]> {
-  const { results } = await db.prepare(`SELECT p.id, p.participant_code AS code, p.full_name AS fullName, COALESCE(t.name,m.zone) AS zone, m.active, m.role, m.team_id AS teamId, t.color AS teamColor
+  const { results } = await db.prepare(`SELECT p.id, p.participant_code AS code, p.full_name AS fullName, COALESCE(t.name,m.zone) AS zone, m.active, m.role, m.team_id AS teamId, t.color AS teamColor, t.image_key AS teamImageKey
     FROM challenge_members m JOIN participants p ON p.id = m.participant_id LEFT JOIN company_teams t ON t.public_id=m.team_id
     WHERE m.gamification_id = ? ORDER BY p.full_name`)
     .bind(challengeId).all<Omit<Member, 'active'> & { active: number }>();
@@ -208,11 +208,11 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return c.json({ error: 'Pantalla no disponible.' }, 404);
 
     const db = c.env.DB;
-    const challenge = await db.prepare(`SELECT g.id, g.title, g.value_precision, g.ranking_unit, g.goal_value, g.goal_unit,
+    const challenge = await db.prepare(`SELECT g.id, g.title, g.end_at, g.value_precision, g.ranking_unit, g.goal_value, g.goal_unit,
       s.settings_json FROM challenge_tv_access a JOIN gamifications g ON g.id = a.gamification_id
       LEFT JOIN challenge_settings s ON s.gamification_id = g.id
       WHERE a.token_hash = ? AND g.tv_enabled = 1 AND g.status = 'active' AND g.end_at >= date('now')`)
-      .bind(await hexDigest(token)).first<{ id: number; title: string; value_precision: number; ranking_unit: string;
+      .bind(await hexDigest(token)).first<{ id: number; title: string; end_at:string; value_precision: number; ranking_unit: string;
         goal_value: number | null; goal_unit: string | null; settings_json: string | null }>();
     if (!challenge) return c.json({ error: 'Pantalla no disponible.' }, 404);
     const settings = challenge.settings_json ? parseChallengeSettings(JSON.parse(challenge.settings_json)) : emptySettings;
@@ -233,18 +233,18 @@ export function registerChallengeDataRoutes(app: Hono<{ Bindings: Env }>, requir
     const projection = latest?.projection_json ? JSON.parse(latest.projection_json) as Projection : null;
     const entries = ranking.results.map((entry: TvEntry) => ({ position: entry.position, score: entry.score_value / scale,
       name: settings.anonymousFrom !== null && entry.position >= settings.anonymousFrom ? `Participante ${entry.position}` : entry.full_name }));
-    return c.json({ title: challenge.title, rankingUnit: challenge.ranking_unit, valuePrecision: challenge.value_precision,
+    return c.json({ title: challenge.title, endAt:challenge.end_at, activeMission:settings.missions.find(m=>!settings.hiddenMetrics.includes(m.metric)&&m.start<=new Date().toISOString().slice(0,10)&&m.end>=new Date().toISOString().slice(0,10))?.title??null,
+      rankingUnit: challenge.ranking_unit, valuePrecision: challenge.value_precision,
       updatedAt: latest?.published_at ?? null, seconds: settings.tvInterval ?? 9, ranking: settings.rankingMode==='teams'?[]:entries,rankingMode:settings.rankingMode??(settings.showTeams?'both':'individual'),
       goal: (settings.goalMetric&&settings.hiddenMetrics.includes(settings.goalMetric)) || challenge.goal_value === null ? null : challenge.goal_value / scale, goalUnit: challenge.goal_unit,
       goalTotal:settings.goalMetric&&settings.hiddenMetrics.includes(settings.goalMetric)?0:projection?.goalTotal ?? (latest?.ranking_total ?? 0) / scale,
       teams: settings.showTeams ? projection?.teams.map(({ name, average }) => ({ name, average })) ?? [] : [],
       news: projection?.news.flatMap((item) => {
-        if((item.missionId&&settings.missions.some(m=>m.id===item.missionId&&settings.hiddenMetrics.includes(m.metric)))||(item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&settings.hiddenMetrics.includes(b.metric))))return [];
-        const index = ranking.results.findIndex((entry: TvEntry) => entry.participant_code === item.code);
-        const published = ranking.results[index] as TvEntry | undefined;
-        const visible = entries[index];
-        return item.code ? published && visible && item.text.startsWith(published.full_name)
-          ? [visible.name + item.text.slice(published.full_name.length)] : [] : [item.text];
+        if((item.metric&&settings.hiddenMetrics.includes(item.metric))||(item.missionId&&settings.missions.some(m=>m.id===item.missionId&&settings.hiddenMetrics.includes(m.metric)))||(item.badgeId&&settings.badges.some(b=>b.id===item.badgeId&&settings.hiddenMetrics.includes(b.metric))))return [];
+        if ([item.code,item.relatedCode].some(code=>code&&!ranking.results.some((entry:TvEntry)=>entry.participant_code===code))) return [];
+        let text=item.text;
+        ranking.results.forEach((entry:TvEntry,index:number)=>{text=text.replaceAll(entry.full_name,entries[index]!.name);});
+        return [text];
       }).slice(0, 4) ?? [],
     });
   });
