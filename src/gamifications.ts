@@ -1586,6 +1586,7 @@ function portalCalculation(settings: ChallengeSettings, projection: Projection |
   const hidden=new Set(isCompany?settings.hiddenMetrics:[]);
   const visibleMissions=settings.missions.filter(m=>!hidden.has(m.metric));
   const safeProjection = projection ? { ...projection,goalTotal:settings.goalMetric&&hidden.has(settings.goalMetric)?0:projection.goalTotal,
+    newBadgeIds:projection.newBadgeIds?.filter(id=>!settings.badges.some(b=>b.id===id&&hidden.has(b.metric))),
     teams: projection.teams.map((team) => ({ ...team, imageUrl:team.imageKey?assetUrlFromKey(team.imageKey):undefined, members:team.members?.flatMap(m=>{const safe=names.get(m.code);return safe?[{...m,code:safe.participantCode,name:safe.fullName}]:[];}),mvpCode: names.get(team.mvpCode)?.participantCode ?? '' })),
     missions: projection.missions.filter(m=>visibleMissions.some(v=>v.id===m.id)).map(({ winners, leaders, ...mission }) => ({ ...mission, winnerCount: winners.length,
       winners:winners.flatMap(id=>{const index=rows.findIndex(r=>r.participant_id===id);const person=ranking[index];return person?[{code:person.participantCode,name:person.fullName}]:[];}),

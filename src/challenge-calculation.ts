@@ -37,7 +37,7 @@ export type MissionResult = {
 
 export type TeamResult = { name: string; total: number; average: number; position: number; change: number | null; mvpCode: string; count: number; id?: string | null; color?: string; imageKey?:string|null; weekAverage?: number; streak?: number; members?: Array<{code:string;name:string;score:number}> };
 export type News = { text: string; priority: number; change?: number; code?: string; relatedCode?: string; metric?: string; badgeId?: string; missionId?: string };
-export type Projection = { dataDate: string; goalTotal: number; teams: TeamResult[]; missions: MissionResult[]; duels: DuelResult[]; news: News[]; milestones?: Array<{id:string;achieved:boolean;percentage:number;reward:string;points:number}>; final?: boolean };
+export type Projection = { dataDate: string; goalTotal: number; teams: TeamResult[]; missions: MissionResult[]; duels: DuelResult[]; news: News[]; newBadgeIds?:string[]; milestones?: Array<{id:string;achieved:boolean;percentage:number;reward:string;points:number}>; final?: boolean };
 export type Publication = { date: string; entries: Map<number, Entry>; projection: Projection | null };
 
 type Input = { sourceName: string; sourceHash: string | null; mode: ImportMode; headers: string[]; rows: unknown[]; allowDecreases: boolean };
@@ -298,6 +298,7 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
       eligible: minimumsMissing.length === 0, minimumsMissing };
   });
   const news: News[] = [];
+  const newBadgeIds=new Set<string>();
   for(const entry of entries) {const old=past[0]?.entries.get(entry.id);entry.streak=bounds.closed?(old?.streak??0):entry.baseScore>(old?.baseScore??0)?(old?.streak??0)+1:0;}
   const missions = evaluateMissions(settings, entries, past, date);
   const missionById = new Map(settings.missions.map((mission) => [mission.id, mission]));
@@ -346,6 +347,7 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
   for (const entry of entries) {
     for (const badge of settings.badges) {
       if (badge.active && badgeEarned(badge, entry, entries, past, bounds.closed===true, settings.missions.length,date) && takeAward(entry.badges, badge.id, badge.points, date)) {
+        newBadgeIds.add(badge.id);
         if (badge.rarity !== 'common') news.push({ text: `${entry.fullName} consigue la insignia «${badge.title}».`, priority: 4, change: badge.points, code: entry.code, badgeId: badge.id });
       }
     }
@@ -421,6 +423,6 @@ export function calculatePublication(raw: unknown, settings: ChallengeSettings, 
     const old = previousTeams.find(({ name }) => team.name === name);
     team.change = old ? old.position - position : null;
   });
-  return { ok: true, input, entries, warnings, projection: { dataDate: date, goalTotal, teams, missions, milestones, final:bounds.closed===true, duels: calculateDuels(settings, entries, past, date),
+  return { ok: true, input, entries, warnings, projection: { dataDate: date, goalTotal, teams, missions, milestones, newBadgeIds:[...newBadgeIds], final:bounds.closed===true, duels: calculateDuels(settings, entries, past, date),
     news: news.sort((left, right) => right.priority - left.priority || (right.change??0)-(left.change??0) || left.text.localeCompare(right.text,'es')).slice(0, 12) } };
 }

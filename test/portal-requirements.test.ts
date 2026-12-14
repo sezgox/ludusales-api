@@ -12,6 +12,13 @@ function run(date:string,config=settings,past:Publication[]=[],values=[1,1],swap
 function history(r:ReturnType<typeof run>):Publication[]{return[{date:r.projection.dataDate,entries:new Map(r.entries.map(e=>[e.id,e])),projection:r.projection}];}
 
 describe('Portal requirements regressions',()=>{
+  it('distinguishes newly earned badges across two publications on the same data date',()=>{
+    const first=run('2026-12-02');
+    const second=run('2026-12-02',settings,history(first));
+    expect(first.projection.newBadgeIds).toEqual(['b']);
+    expect(second.projection.newBadgeIds).toEqual([]);
+    expect(second.entries[0]!.badges).toHaveLength(1);
+  });
   it('removes deleted mission and badge points on the next publication, but keeps deactivated badges',()=>{
     const first=run('2026-12-02');expect(first.entries[0]!.score).toBe(45);
     const inactive=run('2026-12-03',{...settings,missions:[],badges:settings.badges.map(b=>({...b,active:false}))},history(first));
